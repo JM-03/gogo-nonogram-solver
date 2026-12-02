@@ -23,7 +23,7 @@ mkdir -p out && MAKEFUN_INPUT_DIR=practice/input MAKEFUN_OUTPUT_DIR=out node mai
 
 ## Practice result
 
-(TODO — filled in after the final verification run.)
+Practice set (kit `practice/`, scored with the kit scorer): **600,000 / 1,000,000 — 6/10 puzzles solved** (i001–i006), all 10 instances answered in format, deterministic (two runs byte-identical), total runtime ~13 s locally (budget 60 s). House baseline `line-guess 1.0.0` scores **200,000** on the same set (2/10) — this entry beats it by 400,000. The four 60–70 puzzles stay unsolved: line solving settles ~2 of ~4,000 cells on them and probing fixes almost nothing, so they exhaust the fixed work budget (the kit's own reference search with probing also fails them at 2,000,000 work units).
 
 ---
 

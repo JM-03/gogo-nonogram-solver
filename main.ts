@@ -1,16 +1,20 @@
 // gogo-nonogram-solver — deterministic nonogram solver for make.fun
 // nonogram-solver-01-run-20261202.
 //
-// Method: exact line solving by forward/backward placement DP, iterated to
-// a fixed point, then single-cell probing (try both values, keep what is
-// forced), then DFS backtracking on the most constrained line (fewest
-// feasible placements). Any grid satisfying every clue scores; uniqueness
-// is not required.
+// Method: exact line solving by forward/backward placement DP, iterated
+// to a fixed point, then single-cell probing (each unknown cell tried
+// both ways; a value that contradicts is ruled out), then DFS
+// backtracking that branches on whole-line placements of the most
+// constrained line (fewest feasible placements), falling back to a
+// single-cell branch when the placement count is large. Any grid that
+// satisfies every clue scores; uniqueness is not required.
 //
 // Determinism: every budget is a count of work (line solves, probe
-// attempts, DFS nodes) — the program never reads the wall clock, the
+// attempts, search nodes) — the program never reads the wall clock, the
 // environment, or any file outside /input and /bot. Two runs on the same
-// set write byte-identical outputs.
+// set write byte-identical outputs. A puzzle that exhausts its budget is
+// still answered with a format-valid best-effort grid (unknown cells as
+// '.'), so no instance is ever left without a file.
 //
 // Run: node main.ts  (reads /input/<id>/puzzle.txt, writes
 // /output/<id>/solution.txt). Locally, MAKEFUN_INPUT_DIR and
@@ -22,14 +26,20 @@ const INPUT_DIR = process.env.MAKEFUN_INPUT_DIR ?? '/input';
 const OUTPUT_DIR = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
 
 // ---- Fixed work budgets (deterministic; tuned on the practice set) ----
-const MAX_STEPS_PER_PUZZLE = 60000; // line solves per puzzle (all phases)
-const MAX_PROBES_PER_PUZZLE = 8000; // single-cell probe attempts per puzzle
-const MAX_PROBE_ROUNDS = 4;
-const MAX_DFS_NODES_PER_PUZZLE = 12000;
+// One step is one line solve. ~30 microseconds a step on one CPU, so
+// 90,000 steps is roughly 3 seconds a puzzle worst case.
+const MAX_STEPS_PER_PUZZLE = 90000;
+const MAX_PROBES_PER_PUZZLE = 20000; // single-cell probe attempts
+const MAX_PROBE_ROUNDS = 6;
+// A probe round that fixes fewer cells than this is not worth another:
+// on the large random puzzles probing barely moves, so stop early and
+// spend the budget on DFS instead.
+const PROBE_MIN_PROGRESS = 8;
+const MAX_DFS_NODES_PER_PUZZLE = 6000;
 const MAX_DFS_DEPTH = 400;
-const COUNT_CAP = 128; // placement-count cap when picking a branch line
+const PLACEMENT_BRANCH_CAP = 64; // branch on placements only below this
 
-// propagate() result codes
+// propagate() / probe() / dfs() result codes
 const OK = 1;
 const CONTRADICTION = 0;
 const BUDGET_OUT = -1;
@@ -43,7 +53,8 @@ const suffBuf = new Uint8Array(SCRATCH);
  * Exact line solve. line[i]: -1 unknown, 0 empty, 1 filled. clue: block
  * lengths. Writes into ded[i]: -1 no forced value, else 0/1 for unknown
  * cells that are forced. Returns false when no placement is consistent
- * with the known cells (contradiction).
+ * with the known cells (contradiction). Blocks need a one-cell empty gap
+ * between them; the gap cells are checked explicitly in every transition.
  */
 function lineSolve(line, n, clue, ded) {
   const m = clue.length;
@@ -51,8 +62,7 @@ function lineSolve(line, n, clue, ded) {
   const size = (n + 1) * stride;
   const pref = size <= SCRATCH ? prefBuf : new Uint8Array(size);
   const suff = size <= SCRATCH ? suffBuf : new Uint8Array(size);
-  // pref[i][k]: first k blocks fit in cells [0, i). Blocks need a one-cell
-  // empty gap between them; the gap cell is checked by the caller side.
+  // pref[i][k]: first k blocks fit in cells [0, i).
   pref.fill(0, 0, size);
   pref[0] = 1;
   for (let i = 1; i <= n; i++) {
@@ -164,22 +174,54 @@ function countPlacements(line, n, clue, cap) {
   return f[n * stride + m];
 }
 
+/** Enumerate all placements of a line consistent with its known cells (cap). */
+function enumPlacements(line, n, clue, cap) {
+  const m = clue.length;
+  const res = [];
+  const cur = new Int8Array(n);
+  // minLen[k]: cells needed to place blocks k.. starting at a position:
+  // the blocks plus one gap between consecutive blocks (no gap after last).
+  const minLen = new Array(m + 1).fill(0);
+  for (let k = m - 1; k >= 0; k--) minLen[k] = clue[k] + (k === m - 1 ? 0 : 1 + minLen[k + 1]);
+  function rec(k, pos) {
+    if (res.length >= cap) return;
+    if (k === m) {
+      for (let i = pos; i < n; i++) if (line[i] === 1) return;
+      res.push(cur.slice());
+      return;
+    }
+    const b = clue[k];
+    for (let s = pos; s + minLen[k] <= n; s++) {
+      let ok = true;
+      for (let i = pos; i < s; i++) if (line[i] === 1) { ok = false; break; }
+      if (!ok) break; // gap only grows with s, a forced fill stays inside it
+      for (let j = s; j < s + b; j++) if (line[j] === 0) { ok = false; break; }
+      if (!ok) continue;
+      for (let j = s; j < s + b; j++) cur[j] = 1;
+      rec(k + 1, s + b + 1);
+      for (let j = s; j < s + b; j++) cur[j] = 0;
+      if (res.length >= cap) return;
+    }
+  }
+  rec(0, 0);
+  return res;
+}
+
 /**
- * Propagate line deductions to a fixed point. queue holds line ids:
- * 0..h-1 rows, h..h+w-1 columns. seedRow/seedCol (>=0) seed the queue
- * instead of all lines (initAll=false). Returns OK / CONTRADICTION /
- * BUDGET_OUT. work.steps counts line solves against the puzzle budget.
+ * Propagate line deductions to a fixed point. seedIds are line ids to
+ * start from (0..h-1 rows, h..h+w-1 columns); null means all lines.
+ * Returns OK / CONTRADICTION / BUDGET_OUT. work.steps counts line solves
+ * against the puzzle budget.
  */
-function propagate(w, h, rows, cols, g, work, initAll, seedRow, seedCol) {
+function propagate(w, h, rows, cols, g, work, seedIds) {
   const total = w + h;
   const inQ = new Uint8Array(total);
   const q = [];
   const push = (id) => { if (!inQ[id]) { inQ[id] = 1; q.push(id); } };
-  if (initAll) {
+  if (seedIds === null) {
     for (let i = 0; i < total; i++) push(i);
   } else {
-    if (seedRow >= 0) push(seedRow);
-    if (seedCol >= 0) push(h + seedCol);
+    for (const id of seedIds) push(id);
   }
   const line = new Int8Array(Math.max(w, h));
   const ded = new Int8Array(Math.max(w, h));
@@ -205,19 +247,25 @@ function propagate(w, h, rows, cols, g, work, initAll, seedRow, seedCol) {
   return OK;
 }
 
+function countUnknown(g) {
+  let u = 0;
+  for (let i = 0; i < g.length; i++) if (g[i] === -1) u++;
+  return u;
+}
+
 function isSolved(g) {
-  for (let i = 0; i < g.length; i++) if (g[i] === -1) return false;
-  return true;
+  return countUnknown(g) === 0;
 }
 
 /**
  * Single-cell probing: for each unknown cell, try both values with
- * propagation; if one contradicts, the other is forced. Repeats rounds
- * until a round makes no progress. Returns OK / CONTRADICTION / BUDGET_OUT.
+ * propagation; a value that contradicts is ruled out (the other is set
+ * and propagated). Repeats rounds until a round fixes fewer than
+ * PROBE_MIN_PROGRESS cells. Returns OK / CONTRADICTION / BUDGET_OUT.
  */
 function probe(w, h, rows, cols, g, work) {
   for (let round = 0; round < MAX_PROBE_ROUNDS; round++) {
-    let progress = false;
+    const before = countUnknown(g);
     for (let pos = 0; pos < g.length; pos++) {
       if (g[pos] !== -1) continue;
       if (work.probes >= MAX_PROBES_PER_PUZZLE) return BUDGET_OUT;
@@ -228,68 +276,92 @@ function probe(w, h, rows, cols, g, work) {
         work.probes++;
         const g2 = g.slice();
         g2[pos] = v;
-        const r = propagate(w, h, rows, cols, g2, work, false, y, x);
+        const r = propagate(w, h, rows, cols, g2, work, [y, h + x]);
         if (r === BUDGET_OUT) return BUDGET_OUT;
         if (r === CONTRADICTION) { forced = 1 - v; break; }
       }
       if (forced !== -1) {
         g[pos] = forced;
-        const r = propagate(w, h, rows, cols, g, work, false, y, x);
+        const r = propagate(w, h, rows, cols, g, work, [y, h + x]);
         if (r === BUDGET_OUT) return BUDGET_OUT;
         if (r === CONTRADICTION) return CONTRADICTION;
-        progress = true;
       }
     }
-    if (!progress) break;
+    if (countUnknown(g) === 0) return OK;
+    if (before - countUnknown(g) < PROBE_MIN_PROGRESS) break;
   }
   return OK;
 }
 
 /**
- * DFS backtracking on the most constrained line. g is at a fixed point on
- * entry. On success g holds a full solution. Returns OK (solved) /
- * CONTRADICTION (no solution in this subtree) / BUDGET_OUT.
+ * DFS backtracking. Branches on whole-line placements of the most
+ * constrained line (fewest feasible placements among the lines with the
+ * fewest unknown cells), falling back to a single-cell branch when the
+ * placement count is large. g is at a fixed point on entry; on success
+ * g holds a full solution. Returns OK / CONTRADICTION / BUDGET_OUT.
  */
 function dfs(w, h, rows, cols, g, work, depth) {
   if (isSolved(g)) return OK;
   if (depth >= MAX_DFS_DEPTH) return BUDGET_OUT;
   if (work.nodes >= MAX_DFS_NODES_PER_PUZZLE) return BUDGET_OUT;
-  const line = new Int8Array(Math.max(w, h));
-  const ded = new Int8Array(Math.max(w, h));
-  // Pick the line with the fewest feasible placements (>1) that still
-  // has unknown cells; among its cells, the first that differs across
-  // placements becomes the branch cell.
-  let bestCount = Infinity;
-  let bestIsRow = true;
-  let bestIdx = -1;
+  const cands = [];
   for (let r = 0; r < h; r++) {
-    let unknown = false;
-    for (let x = 0; x < w; x++) if (g[r * w + x] === -1) { unknown = true; break; }
-    if (!unknown) continue;
-    for (let x = 0; x < w; x++) line[x] = g[r * w + x];
-    const c = countPlacements(line, w, rows[r], COUNT_CAP);
-    if (c > 1 && c < bestCount) { bestCount = c; bestIsRow = true; bestIdx = r; }
+    let u = 0;
+    for (let x = 0; x < w; x++) if (g[r * w + x] === -1) u++;
+    if (u > 0) cands.push({ isRow: true, idx: r, u });
   }
   for (let c = 0; c < w; c++) {
-    let unknown = false;
-    for (let y = 0; y < h; y++) if (g[y * w + c] === -1) { unknown = true; break; }
-    if (!unknown) continue;
-    for (let y = 0; y < h; y++) line[y] = g[y * w + c];
-    const cnt = countPlacements(line, h, cols[c], COUNT_CAP);
-    if (cnt > 1 && cnt < bestCount) { bestCount = cnt; bestIsRow = false; bestIdx = c; }
+    let u = 0;
+    for (let y = 0; y < h; y++) if (g[y * w + c] === -1) u++;
+    if (u > 0) cands.push({ isRow: false, idx: c, u });
   }
-  if (bestIdx === -1) return CONTRADICTION; // unknowns but no line can move: stuck
-  const n = bestIsRow ? w : h;
-  const clue = bestIsRow ? rows[bestIdx] : cols[bestIdx];
-  for (let i = 0; i < n; i++) {
-    line[i] = bestIsRow ? g[bestIdx * w + i] : g[i * w + bestIdx];
+  if (cands.length === 0) return CONTRADICTION;
+  cands.sort((a, b) => (a.u - b.u) || (a.isRow === b.isRow ? a.idx - b.idx : (a.isRow ? -1 : 1)));
+  const line = new Int8Array(Math.max(w, h));
+  const ded = new Int8Array(Math.max(w, h));
+  let best = null;
+  for (const cand of cands.slice(0, 6)) {
+    const n = cand.isRow ? w : h;
+    const clue = cand.isRow ? rows[cand.idx] : cols[cand.idx];
+    for (let i = 0; i < n; i++) line[i] = cand.isRow ? g[cand.idx * w + i] : g[i * w + cand.idx];
+    const cnt = countPlacements(line, n, clue, PLACEMENT_BRANCH_CAP);
+    if (cnt > 1 && (best === null || cnt < best.count)) {
+      best = { isRow: cand.isRow, idx: cand.idx, count: cnt, n, clue };
+    }
   }
+  if (best === null) return CONTRADICTION;
+  const n = best.n;
+  const clue = best.clue;
+  for (let i = 0; i < n; i++) line[i] = best.isRow ? g[best.idx * w + i] : g[i * w + best.idx];
+  if (best.count <= PLACEMENT_BRANCH_CAP) {
+    // Branch over whole-line placements: each sets many cells at once.
+    const placements = enumPlacements(line, n, clue, best.count);
+    for (const p of placements) {
+      if (work.nodes >= MAX_DFS_NODES_PER_PUZZLE) return BUDGET_OUT;
+      work.nodes++;
+      const g2 = g.slice();
+      const seeds = [best.isRow ? best.idx : h + best.idx];
+      for (let i = 0; i < n; i++) {
+        const pos = best.isRow ? best.idx * w + i : i * w + best.idx;
+        if (g[pos] === -1) seeds.push(best.isRow ? h + i : i);
+        g2[pos] = p[i];
+      }
+      const r = propagate(w, h, rows, cols, g2, work, seeds);
+      if (r === BUDGET_OUT) return BUDGET_OUT;
+      if (r === CONTRADICTION) continue;
+      const s = dfs(w, h, rows, cols, g2, work, depth + 1);
+      if (s === OK) { g.set(g2); return OK; }
+      if (s === BUDGET_OUT) return BUDGET_OUT;
+    }
+    return CONTRADICTION;
+  }
+  // Fallback: single-cell branch on the most constrained line.
   if (!lineSolve(line, n, clue, ded)) return CONTRADICTION;
   let bx = -1;
   let by = -1;
   for (let i = 0; i < n; i++) {
     if (line[i] === -1 && ded[i] === -1) {
-      if (bestIsRow) { by = bestIdx; bx = i; } else { by = i; bx = bestIdx; }
+      if (best.isRow) { by = best.idx; bx = i; } else { by = i; bx = best.idx; }
       break;
     }
   }
@@ -300,7 +372,7 @@ function dfs(w, h, rows, cols, g, work, depth) {
     work.nodes++;
     const g2 = g.slice();
     g2[pos] = v;
-    const r = propagate(w, h, rows, cols, g2, work, false, by, bx);
+    const r = propagate(w, h, rows, cols, g2, work, [by, h + bx]);
     if (r === BUDGET_OUT) return BUDGET_OUT;
     if (r === CONTRADICTION) continue;
     const s = dfs(w, h, rows, cols, g2, work, depth + 1);
@@ -315,13 +387,9 @@ function solvePuzzle(puzzle) {
   const { w, h, rows, cols } = puzzle;
   const g = new Int8Array(w * h).fill(-1);
   const work = { steps: 0, probes: 0, nodes: 0 };
-  let r = propagate(w, h, rows, cols, g, work, true, -1, -1);
-  if (r === OK && !isSolved(g)) r = probe(w, h, rows, cols, g, work);
-  if (r === OK && !isSolved(g)) {
-    const s = dfs(w, h, rows, cols, g, work, 0);
-    if (s === OK) r = OK;
-  }
-  void r;
+  let r = propagate(w, h, rows, cols, g, work, null);
+  if (r !== CONTRADICTION && !isSolved(g)) r = probe(w, h, rows, cols, g, work);
+  if (r !== CONTRADICTION && !isSolved(g)) dfs(w, h, rows, cols, g, work, 0);
   return g;
 }
 
